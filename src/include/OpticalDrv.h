@@ -3,7 +3,10 @@
 
 #define OPTICAL_MAX_TOUCH_POINTS 10
 
-#pragma pack(1)
+#define OPTICAL_TOUCH_PACKET_SIZE(touch_point_count) \
+    ((touch_point_count) * sizeof(OpticalReportTouchPoint) + sizeof(unsigned short))
+#define OPTICAL_MULTITOUCH_PACKET_SIZE(touch_point_count) \
+    OPTICAL_TOUCH_PACKET_SIZE(touch_point_count)
 
 typedef unsigned char OpticalReportTouchPointStateFlag;
 #define OpticalReportTouchPointStateFlag_None       ((OpticalReportTouchPointStateFlag)0x00)
@@ -17,24 +20,19 @@ typedef struct _OpticalReportTouchPoint
     signed short y;
     signed short width;
     signed short height;
-}
-OpticalReportTouchPoint;
+} __attribute__((packed)) OpticalReportTouchPoint;
 
 typedef struct _OpticalReportPacketSingleTouch
 {
     OpticalReportTouchPoint touchPoint;
     unsigned short scanTime;
-}
-OpticalReportPacketSingleTouch;
+} __attribute__((packed)) OpticalReportPacketSingleTouch;
 
 typedef struct _OpticalReportPacketMultiTouch
 {
     OpticalReportTouchPoint touchPoint[OPTICAL_MAX_TOUCH_POINTS];
     unsigned short scanTime;
-}
-OpticalReportPacketMultiTouch;
-
-#pragma pack()
+} OpticalReportPacketMultiTouch;
 
 struct optical_variant
 {
@@ -42,7 +40,7 @@ struct optical_variant
     unsigned int touch_point_count;
 };
 
-//control code
+/* IOCTL control codes */
 #define OPTICAL_IOCTL_CODE_TYPE_MASK                        0x00ff0000u
 
 #define OPTICAL_IOCTL_CODE_TYPE_SET_REPORT                  0x00100000u
@@ -60,6 +58,7 @@ struct optical_variant
 
 #define OPTICAL_IOCTL_CODE_LENGTH_MASK                      0x0000ffffu
 
-#define OPTICAL_IOCTL_CODE(type, length)                    (((type) & OPTICAL_IOCTL_CODE_TYPE_MASK) | ((length) & OPTICAL_IOCTL_CODE_LENGTH_MASK))
+#define OPTICAL_IOCTL_CODE(type, length) \
+    (((type) & OPTICAL_IOCTL_CODE_TYPE_MASK) | ((length) & OPTICAL_IOCTL_CODE_LENGTH_MASK))
 
-#endif // _OPTICAL_DRV_H_
+#endif /* _OPTICAL_DRV_H_ */
