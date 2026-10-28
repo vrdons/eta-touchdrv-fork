@@ -152,8 +152,10 @@ static void optical_maybe_stop_urb(device_context* optical)
 
 static ssize_t optical_read(struct file * filp, char * buffer, size_t count, loff_t * ppos)
 {
-    ssize_t r;
-    device_context * optical;
+    device_context *optical;
+    unsigned char stack_buffer[OPTICAL_DEFAULT_MAX_PACKET_SIZE];
+    unsigned char *local_buffer = stack_buffer;
+    ssize_t ret;
 
     optical = filp->private_data;
     if (optical == NULL)
@@ -161,29 +163,44 @@ static ssize_t optical_read(struct file * filp, char * buffer, size_t count, lof
         return -EFAULT;
     }
 
-    spin_lock_irq(&optical->lock);
-    do
+    if (optical->buffer_capacity > sizeof(stack_buffer))
     {
-        if (optical->buffer_length <= 0)
+        local_buffer = kmalloc(optical->buffer_capacity, GFP_KERNEL);
+        if (local_buffer == NULL)
         {
-            r = 0;
-            break;
+            return -ENOMEM;
         }
-        if (count > optical->buffer_length)
-        {
-            count = optical->buffer_length;
-        }
-        optical->buffer_length = 0;
-        if (copy_to_user(buffer, optical->buffer, count) != 0)
-        {
-            r = -EFAULT;
-            break;
-        }
-        r = count;
-    } while (false);
+    }
+
+    /* copy_to_user can sleep, so it must not run under the spinlock */
+    spin_lock_irq(&optical->lock);
+    if (optical->buffer_length == 0)
+    {
+        spin_unlock_irq(&optical->lock);
+        ret = 0;
+        goto out;
+    }
+    if (count > optical->buffer_length)
+    {
+        count = optical->buffer_length;
+    }
+    memcpy(local_buffer, optical->buffer, count);
+    optical->buffer_length = 0;
     spin_unlock_irq(&optical->lock);
 
-    return r;
+    if (copy_to_user(buffer, local_buffer, count) != 0)
+    {
+        ret = -EFAULT;
+        goto out;
+    }
+    ret = count;
+
+out:
+    if (local_buffer != stack_buffer)
+    {
+        kfree(local_buffer);
+    }
+    return ret;
 }
 
 static ssize_t optical_write(struct file * filp, const char * user_buffer, size_t count, loff_t * ppos)
