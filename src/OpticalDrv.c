@@ -55,6 +55,7 @@ typedef struct _device_context
     unsigned int buffer_capacity;
     unsigned char *buffer;
     unsigned int buffer_length;
+    unsigned long active_touch_slots;
 
     bool urb_submitted;
     bool input_device_open;
@@ -279,86 +280,35 @@ static long sync_absolute_mouse(device_context *optical, unsigned short length, 
     // TODO
     return 0;
 }
-static long sync_singletouch(device_context *optical, unsigned short length, void const* data)
+static long sync_touch_points(device_context *optical,
+                              const OpticalReportTouchPoint *touch_points,
+                              size_t touch_point_count)
 {
-    OpticalReportPacketSingleTouch value;
-    int r;
+    size_t i;
 
-    if (length < sizeof(value))
+    if (optical->input_dev == NULL)
     {
-        return 0;
+        return -ENODEV;
     }
-    r = copy_from_user(&value, data, sizeof(value));
-    if (r != 0)
-    {
-        return 0;
-    }
-    if ((value.touchPoint.state & OpticalReportTouchPointStateFlag_IsValid) == 0)
-    {
-        return sizeof(value);
-    }
-    input_mt_slot(optical->input_dev, 0);
-    if ((value.touchPoint.state & OpticalReportTouchPointStateFlag_IsTouched) != 0)
-    {
-        input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, true);
-        input_report_abs(optical->input_dev, ABS_MT_TOUCH_MAJOR, value.touchPoint.width);
-        input_report_abs(optical->input_dev, ABS_MT_TOUCH_MINOR, value.touchPoint.height);
-        input_report_abs(optical->input_dev, ABS_MT_POSITION_X, value.touchPoint.x);
-        input_report_abs(optical->input_dev, ABS_MT_POSITION_Y, value.touchPoint.y);
-    }
-    else
-    {
-        input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, false);
-    }
-    input_sync(optical->input_dev);
-    return sizeof(value);
-}
-static long sync_multitouch(device_context *optical, unsigned short length, void const* data)
-{
-    OpticalReportTouchPoint *touch_points;
-    unsigned int point_count;
-    unsigned int packet_size;
-    int i;
-    int r;
 
-    /* Reports may carry fewer points than the variant maximum (partial
-     * update); unreported slots keep their state. */
-    if (length < OPTICAL_MULTITOUCH_PACKET_SIZE(1))
+    for (i = 0; i < touch_point_count; i++)
     {
-        return 0;
-    }
-    point_count = (length - sizeof(unsigned short)) / sizeof(OpticalReportTouchPoint);
-    point_count = min(point_count, optical->variant->touch_point_count);
-    packet_size = OPTICAL_MULTITOUCH_PACKET_SIZE(point_count);
-    touch_points = kmalloc(packet_size, GFP_KERNEL);
-    if (touch_points == NULL)
-    {
-        return -ENOMEM;
-    }
-    r = copy_from_user(touch_points, data, packet_size);
-    if (r != 0)
-    {
-        kfree(touch_points);
-        return 0;
-    }
-    for (i = 0; i < point_count; i++)
-    {
-        /* Ensure we always select the slot so we can report releases even when
-         * the incoming report marks the slot as invalid (IsValid == 0).
-         * Some upstream code may mark a point invalid instead of explicitly
-         * sending an "Up" event; treating invalid as release prevents stuck
-         * touches in the input layer. */
-        input_mt_slot(optical->input_dev, i);
+        bool touched;
+
         if ((touch_points[i].state & OpticalReportTouchPointStateFlag_IsValid) == 0)
         {
-            /* Report slot as released */
-            input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, false);
+            /* Daemons send partial updates; invalid slots mean no change. */
             continue;
         }
 
-        if ((touch_points[i].state & OpticalReportTouchPointStateFlag_IsTouched) != 0)
+        input_mt_slot(optical->input_dev, i);
+
+        touched = (touch_points[i].state & OpticalReportTouchPointStateFlag_IsTouched) != 0;
+        input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, touched);
+
+        if (touched)
         {
-            input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, true);
+            optical->active_touch_slots |= BIT(i);
             input_report_abs(optical->input_dev, ABS_MT_TOUCH_MAJOR, touch_points[i].width);
             input_report_abs(optical->input_dev, ABS_MT_TOUCH_MINOR, touch_points[i].height);
             input_report_abs(optical->input_dev, ABS_MT_POSITION_X, touch_points[i].x);
@@ -366,12 +316,66 @@ static long sync_multitouch(device_context *optical, unsigned short length, void
         }
         else
         {
-            input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, false);
+            optical->active_touch_slots &= ~BIT(i);
         }
     }
+
+    input_report_key(optical->input_dev, BTN_TOUCH, optical->active_touch_slots != 0);
     input_sync(optical->input_dev);
-    kfree(touch_points);
-    return packet_size;
+    return 0;
+}
+
+static void release_touch_points(device_context *optical)
+{
+    size_t i;
+
+    if (optical == NULL || optical->input_dev == NULL)
+    {
+        return;
+    }
+
+    for (i = 0; i < optical->variant->touch_point_count; i++)
+    {
+        input_mt_slot(optical->input_dev, i);
+        input_mt_report_slot_state(optical->input_dev, MT_TOOL_FINGER, false);
+    }
+
+    optical->active_touch_slots = 0;
+    input_report_key(optical->input_dev, BTN_TOUCH, 0);
+    input_sync(optical->input_dev);
+}
+
+static long sync_touch_report(device_context *optical, unsigned short length,
+                              void const *data, size_t touch_point_count)
+{
+    OpticalReportTouchPoint points[OPTICAL_MAX_TOUCH_POINTS];
+    size_t packet_size;
+    size_t points_bytes;
+    long ret;
+
+    if (touch_point_count == 0 || touch_point_count > OPTICAL_MAX_TOUCH_POINTS)
+    {
+        return -EINVAL;
+    }
+
+    packet_size = OPTICAL_TOUCH_PACKET_SIZE(touch_point_count);
+    if (length < packet_size)
+    {
+        return -EINVAL;
+    }
+
+    points_bytes = touch_point_count * sizeof(OpticalReportTouchPoint);
+    if (copy_from_user(points, data, points_bytes) != 0)
+    {
+        return -EFAULT;
+    }
+
+    ret = sync_touch_points(optical, points, touch_point_count);
+    if (ret < 0)
+    {
+        return ret;
+    }
+    return (long)packet_size;
 }
 static long sync_keyboard(device_context *optical, unsigned short length, void const* data)
 {
@@ -417,9 +421,11 @@ static long optical_unlocked_ioctl(struct file * filp, unsigned int ctl_code, un
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_ABSOLUTEMOUSE:
         return sync_absolute_mouse(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_SINGLETOUCH:
-        return sync_singletouch(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_touch_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK,
+                                 (void const *)ctl_param, 1);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_MULTITOUCH:
-        return sync_multitouch(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_touch_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK,
+                                 (void const *)ctl_param, optical->variant->touch_point_count);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_KEYBOARD:
         return sync_keyboard(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_DIAGNOSIS:
@@ -498,6 +504,7 @@ static int optical_release(struct inode * inode, struct file * filp)
 
     if (device != NULL)
     {
+        release_touch_points(device);
         optical_maybe_stop_urb(device);
     }
 
@@ -583,6 +590,7 @@ static void optical_close_device(struct input_dev * input_dev)
     device->input_device_open = false;
     mutex_unlock(&optical_file_lock);
 
+    release_touch_points(device);
     optical_maybe_stop_urb(device);
 }
 
@@ -784,6 +792,7 @@ static void optical_disconnect(struct usb_interface * intf)
     mutex_unlock(&optical_file_lock);
 
     cancel_urb(optical);
+    release_touch_points(optical);
     input_unregister_device(optical->input_dev);
     usb_free_urb(optical->interrupt_urb);
     usb_free_coherent(optical->usb_device, optical->buffer_capacity, optical->ongoing_buffer, optical->ongoing_buffer_dma);

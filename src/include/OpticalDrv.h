@@ -5,8 +5,6 @@
 
 #define OPTICAL_TOUCH_PACKET_SIZE(touch_point_count) \
     ((touch_point_count) * sizeof(OpticalReportTouchPoint) + sizeof(unsigned short))
-#define OPTICAL_MULTITOUCH_PACKET_SIZE(touch_point_count) \
-    OPTICAL_TOUCH_PACKET_SIZE(touch_point_count)
 
 typedef unsigned char OpticalReportTouchPointStateFlag;
 #define OpticalReportTouchPointStateFlag_None       ((OpticalReportTouchPointStateFlag)0x00)
@@ -21,18 +19,6 @@ typedef struct _OpticalReportTouchPoint
     signed short width;
     signed short height;
 } __attribute__((packed)) OpticalReportTouchPoint;
-
-typedef struct _OpticalReportPacketSingleTouch
-{
-    OpticalReportTouchPoint touchPoint;
-    unsigned short scanTime;
-} __attribute__((packed)) OpticalReportPacketSingleTouch;
-
-typedef struct _OpticalReportPacketMultiTouch
-{
-    OpticalReportTouchPoint touchPoint[OPTICAL_MAX_TOUCH_POINTS];
-    unsigned short scanTime;
-} OpticalReportPacketMultiTouch;
 
 struct optical_variant
 {
