@@ -19,6 +19,7 @@
 #define DRIVER_NAME                     "Optical touch device"
 #define OPTICAL_MINOR_BASE              0
 #define OPTICAL_DEFAULT_MAX_PACKET_SIZE 64
+#define OPTICAL_RX_RING_SIZE            16
 
 #define err(format, arg...) \
     printk(KERN_ERR KBUILD_MODNAME ": " format "\n", ##arg)
@@ -52,8 +53,11 @@ typedef struct _device_context
 
     unsigned int max_packet_size;
     unsigned int buffer_capacity;
-    unsigned char *buffer;
-    unsigned int buffer_length;
+    unsigned char *rx_storage;
+    unsigned int rx_lengths[OPTICAL_RX_RING_SIZE];
+    unsigned int rx_head;
+    unsigned int rx_tail;
+    unsigned int rx_count;
     unsigned long active_touch_slots;
 
     bool char_dev_open;
@@ -91,6 +95,13 @@ static const struct usb_device_id dev_table[] =
 static struct usb_driver optical_driver;
 static DEFINE_MUTEX(optical_file_lock);
 
+static void optical_rx_reset_locked(device_context *optical)
+{
+    optical->rx_head = 0;
+    optical->rx_tail = 0;
+    optical->rx_count = 0;
+}
+
 static void optical_delete(struct kref *kref)
 {
     device_context *optical = container_of(kref, device_context, kref);
@@ -108,7 +119,7 @@ static void optical_delete(struct kref *kref)
     {
         usb_put_dev(optical->usb_device);
     }
-    kfree(optical->buffer);
+    kfree(optical->rx_storage);
     kfree(optical);
 }
 
@@ -199,20 +210,27 @@ static ssize_t optical_read(struct file *filp, char __user *buffer,
         }
     }
 
-    /* copy_to_user can sleep, so it must not run under the spinlock */
+    /* copy_to_user can sleep, so dequeue into a local buffer under lock */
     spin_lock_irq(&optical->lock);
-    if (optical->buffer_length == 0)
+    if (optical->rx_count == 0)
     {
         spin_unlock_irq(&optical->lock);
         ret = 0;
         goto out;
     }
-    if (count > optical->buffer_length)
     {
-        count = optical->buffer_length;
+        const unsigned char *src =
+            optical->rx_storage + (optical->rx_tail * optical->buffer_capacity);
+        unsigned int packet_len = optical->rx_lengths[optical->rx_tail];
+
+        optical->rx_tail = (optical->rx_tail + 1) % OPTICAL_RX_RING_SIZE;
+        optical->rx_count--;
+        if (count > packet_len)
+        {
+            count = packet_len;
+        }
+        memcpy(local_buffer, src, count);
     }
-    memcpy(local_buffer, optical->buffer, count);
-    optical->buffer_length = 0;
     spin_unlock_irq(&optical->lock);
 
     if (copy_to_user(buffer, local_buffer, count) != 0)
@@ -521,6 +539,10 @@ static int optical_open(struct inode *inode, struct file *filp)
     kref_get(&optical->kref);
     mutex_unlock(&optical_file_lock);
 
+    spin_lock_irq(&optical->lock);
+    optical_rx_reset_locked(optical);
+    spin_unlock_irq(&optical->lock);
+
     filp->private_data = optical;
 
     retval = optical_ensure_urb_started(optical, GFP_KERNEL);
@@ -591,9 +613,20 @@ static void on_interrupt(struct urb *interrupt_urb)
     {
         unsigned int length = min_t(unsigned int, interrupt_urb->actual_length,
                                     optical->buffer_capacity);
+        unsigned char *dst =
+            optical->rx_storage + (optical->rx_head * optical->buffer_capacity);
 
-        memcpy(optical->buffer, optical->ongoing_buffer, length);
-        optical->buffer_length = length;
+        memcpy(dst, optical->ongoing_buffer, length);
+        optical->rx_lengths[optical->rx_head] = length;
+        optical->rx_head = (optical->rx_head + 1) % OPTICAL_RX_RING_SIZE;
+        if (optical->rx_count == OPTICAL_RX_RING_SIZE)
+        {
+            optical->rx_tail = (optical->rx_tail + 1) % OPTICAL_RX_RING_SIZE;
+        }
+        else
+        {
+            optical->rx_count++;
+        }
     }
     spin_unlock_irqrestore(&optical->lock, flags);
 
@@ -770,8 +803,9 @@ static int optical_probe(struct usb_interface *intf,
     }
 
     optical->buffer_capacity = optical->max_packet_size;
-    optical->buffer = kzalloc(optical->buffer_capacity, GFP_KERNEL);
-    if (optical->buffer == NULL)
+    optical->rx_storage = kcalloc(OPTICAL_RX_RING_SIZE,
+                                  optical->buffer_capacity, GFP_KERNEL);
+    if (optical->rx_storage == NULL)
     {
         retval = -ENOMEM;
         goto err_put_kref;
