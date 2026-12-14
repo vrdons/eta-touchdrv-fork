@@ -9,10 +9,12 @@
 #include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/usb.h>
 #include <linux/usb/input.h>
+#include <linux/wait.h>
 
 #include "OpticalDrv.h"
 
@@ -20,6 +22,7 @@
 #define OPTICAL_MINOR_BASE              0
 #define OPTICAL_DEFAULT_MAX_PACKET_SIZE 64
 #define OPTICAL_RX_RING_SIZE            16
+#define OPTICAL_READ_TIMEOUT_MS         100
 
 #define err(format, arg...) \
     printk(KERN_ERR KBUILD_MODNAME ": " format "\n", ##arg)
@@ -47,6 +50,7 @@ typedef struct _device_context
     struct urb *interrupt_urb;
 
     spinlock_t lock;
+    wait_queue_head_t read_wait;
 
     unsigned char *ongoing_buffer;
     dma_addr_t ongoing_buffer_dma;
@@ -179,6 +183,7 @@ static void optical_maybe_stop_urb(device_context *optical)
     {
         WRITE_ONCE(optical->urb_submitted, false);
         cancel_urb(optical);
+    wake_up_interruptible_all(&optical->read_wait);
     }
     mutex_unlock(&optical_file_lock);
 }
@@ -189,6 +194,8 @@ static ssize_t optical_read(struct file *filp, char __user *buffer,
     device_context *optical;
     unsigned char stack_buffer[OPTICAL_DEFAULT_MAX_PACKET_SIZE];
     unsigned char *local_buffer = stack_buffer;
+    unsigned int packet_len = 0;
+    long wait_res;
     ssize_t ret;
 
     optical = filp->private_data;
@@ -210,28 +217,65 @@ static ssize_t optical_read(struct file *filp, char __user *buffer,
         }
     }
 
-    /* copy_to_user can sleep, so dequeue into a local buffer under lock */
-    spin_lock_irq(&optical->lock);
-    if (optical->rx_count == 0)
+    for (;;)
     {
-        spin_unlock_irq(&optical->lock);
-        ret = 0;
-        goto out;
-    }
-    {
-        const unsigned char *src =
-            optical->rx_storage + (optical->rx_tail * optical->buffer_capacity);
-        unsigned int packet_len = optical->rx_lengths[optical->rx_tail];
+        bool has_packet = false;
 
-        optical->rx_tail = (optical->rx_tail + 1) % OPTICAL_RX_RING_SIZE;
-        optical->rx_count--;
-        if (count > packet_len)
+        /* copy_to_user can sleep, so dequeue into a local buffer under lock */
+        spin_lock_irq(&optical->lock);
+        if (optical->rx_count > 0)
         {
-            count = packet_len;
+            const unsigned char *src =
+                optical->rx_storage + (optical->rx_tail * optical->buffer_capacity);
+
+            packet_len = optical->rx_lengths[optical->rx_tail];
+            optical->rx_tail = (optical->rx_tail + 1) % OPTICAL_RX_RING_SIZE;
+            optical->rx_count--;
+            if (count > packet_len)
+            {
+                count = packet_len;
+            }
+            memcpy(local_buffer, src, count);
+            has_packet = true;
         }
-        memcpy(local_buffer, src, count);
+        spin_unlock_irq(&optical->lock);
+
+        if (has_packet)
+        {
+            break;
+        }
+
+        if (READ_ONCE(optical->disconnected))
+        {
+            ret = -ENODEV;
+            goto out;
+        }
+        if (filp->f_flags & O_NONBLOCK)
+        {
+            ret = -EAGAIN;
+            goto out;
+        }
+
+        wait_res = wait_event_interruptible_timeout(
+            optical->read_wait,
+            READ_ONCE(optical->rx_count) > 0 || READ_ONCE(optical->disconnected),
+            msecs_to_jiffies(OPTICAL_READ_TIMEOUT_MS));
+        if (READ_ONCE(optical->disconnected))
+        {
+            ret = -ENODEV;
+            goto out;
+        }
+        if (wait_res == 0)
+        {
+            ret = 0;
+            goto out;
+        }
+        if (wait_res < 0)
+        {
+            ret = wait_res;
+            goto out;
+        }
     }
-    spin_unlock_irq(&optical->lock);
 
     if (copy_to_user(buffer, local_buffer, count) != 0)
     {
@@ -246,6 +290,32 @@ out:
         kfree(local_buffer);
     }
     return ret;
+}
+
+static __poll_t optical_poll(struct file *filp, poll_table *wait)
+{
+    device_context *optical = filp->private_data;
+    __poll_t mask = 0;
+
+    if (optical == NULL || READ_ONCE(optical->disconnected))
+    {
+        return EPOLLHUP | EPOLLERR;
+    }
+
+    poll_wait(filp, &optical->read_wait, wait);
+
+    spin_lock_irq(&optical->lock);
+    if (optical->rx_count > 0)
+    {
+        mask |= EPOLLIN | EPOLLRDNORM;
+    }
+    spin_unlock_irq(&optical->lock);
+
+    if (READ_ONCE(optical->disconnected))
+    {
+        mask |= EPOLLHUP | EPOLLERR;
+    }
+    return mask;
 }
 
 static ssize_t optical_write(struct file *filp, const char __user *user_buffer,
@@ -588,6 +658,7 @@ static const struct file_operations optical_fops =
     .owner = THIS_MODULE,
     .read = optical_read,
     .write = optical_write,
+    .poll = optical_poll,
     .unlocked_ioctl = optical_unlocked_ioctl,
     .open = optical_open,
     .release = optical_release,
@@ -597,6 +668,7 @@ static void on_interrupt(struct urb *interrupt_urb)
 {
     device_context *optical = interrupt_urb->context;
     unsigned long flags;
+    bool has_data = false;
 
     switch (interrupt_urb->status)
     {
@@ -627,8 +699,14 @@ static void on_interrupt(struct urb *interrupt_urb)
         {
             optical->rx_count++;
         }
+        has_data = true;
     }
     spin_unlock_irqrestore(&optical->lock, flags);
+
+    if (has_data)
+    {
+        wake_up_interruptible(&optical->read_wait);
+    }
 
     if (READ_ONCE(optical->disconnected) || !READ_ONCE(optical->urb_submitted) ||
         !optical_has_active_consumer(optical))
@@ -787,6 +865,7 @@ static int optical_probe(struct usb_interface *intf,
 
     kref_init(&optical->kref);
     spin_lock_init(&optical->lock);
+    init_waitqueue_head(&optical->read_wait);
 
     optical->variant = (const struct optical_variant *)id->driver_info;
     snprintf(optical->pool.class_name, sizeof(optical->pool.class_name),
@@ -867,6 +946,7 @@ static int optical_probe(struct usb_interface *intf,
     {
         usb_set_intfdata(intf, NULL);
         cancel_urb(optical);
+    wake_up_interruptible_all(&optical->read_wait);
         input_unregister_device(optical->input_dev);
         optical->input_dev = NULL;
         goto err_put_kref;
@@ -902,6 +982,7 @@ static void optical_disconnect(struct usb_interface *intf)
     mutex_unlock(&optical_file_lock);
 
     cancel_urb(optical);
+    wake_up_interruptible_all(&optical->read_wait);
 
     if (input_dev != NULL)
     {
