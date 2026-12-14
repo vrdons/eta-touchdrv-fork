@@ -1,7 +1,10 @@
 #!/usr/bin/make -f
 
-VERSION=$(shell dpkg-parsechangelog --show-field=Version|rev|cut -d- -f2-|rev)
+include /usr/share/dpkg/pkg-info.mk
+
+UPSTREAM_VERSION := $(DEB_VERSION_UPSTREAM)
 DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH)
+
 ifeq ($(DEB_HOST_ARCH),amd64)
 TOUCH_ARCH := x86_64
 else ifeq ($(DEB_HOST_ARCH),arm64)
@@ -16,9 +19,19 @@ TOUCH4_CALIBRATION := $(wildcard bin/touch4/OpticalCalibrationTool.$(TOUCH_ARCH)
 %:
 	dh $@ --with dkms
 
+override_dh_auto_build:
+	# Kernel module is compiled dynamically on target systems via DKMS
+
+override_dh_auto_clean:
+	rm -f src/*.o src/*.ko src/*.mod* src/.*.cmd src/modules.order src/Module.symvers
+	rm -rf src/.tmp_versions
+
 override_dh_install:
-	dh_install src/Makefile src/OpticalDrv.c src/include/OpticalDrv.h \
-		usr/src/eta-touchdrv-$(VERSION)/
+	dh_install src/Makefile src/OpticalDrv.c usr/src/eta-touchdrv-$(UPSTREAM_VERSION)/
+	dh_install src/include/OpticalDrv.h usr/src/eta-touchdrv-$(UPSTREAM_VERSION)/include/
+	dh_install debian/eta-touchdrv.modules-load.conf usr/lib/modules-load.d/
+	mv debian/eta-touchdrv/usr/lib/modules-load.d/eta-touchdrv.modules-load.conf \
+		debian/eta-touchdrv/usr/lib/modules-load.d/eta-touchdrv.conf
 ifneq ($(strip $(TOUCH2_SERVER)),)
 	dh_install $(TOUCH2_SERVER) usr/bin/touch2/
 endif
@@ -31,13 +44,19 @@ endif
 ifneq ($(strip $(TOUCH4_CALIBRATION)),)
 	dh_install $(TOUCH4_CALIBRATION) usr/bin/touch4/
 endif
-	dh_install touchdrv_launcher usr/bin
+	dh_install touchdrv_launcher usr/bin/
 
 override_dh_fixperms:
 	dh_fixperms
-	chmod 744 debian/eta-touchdrv/usr/bin/touchdrv_launcher
-	if [ -d debian/eta-touchdrv/usr/bin/touch2 ]; then chmod 744 debian/eta-touchdrv/usr/bin/touch2/*; fi
-	if [ -d debian/eta-touchdrv/usr/bin/touch4 ]; then chmod 744 debian/eta-touchdrv/usr/bin/touch4/*; fi
+	chmod 0755 debian/eta-touchdrv/usr/bin/touchdrv_launcher
+	if [ -d debian/eta-touchdrv/usr/bin/touch2 ]; then chmod 0755 debian/eta-touchdrv/usr/bin/touch2/*; fi
+	if [ -d debian/eta-touchdrv/usr/bin/touch4 ]; then chmod 0755 debian/eta-touchdrv/usr/bin/touch4/*; fi
+
+override_dh_dwz:
+	# Skip dwz on prebuilt vendor binaries
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
 
 override_dh_dkms:
-	dh_dkms -V $(VERSION)
+	dh_dkms -V $(UPSTREAM_VERSION)

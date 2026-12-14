@@ -1,13 +1,7 @@
-# Optical devices (6615)
-ACTION=="remove", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", RUN+="/usr/bin/systemctl stop eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0084", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0085", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0086", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0087", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0088", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="6615", ATTR{idProduct}=="0c20", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
+# Optical devices (6615) - 2-camera sensors
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="6615", ATTR{idProduct}=="0084|0085|0086|0087|0088|0c20", RUN{builtin}+="kmod load OpticalDrv", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch2.service"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="6615", RUN+="/bin/systemctl stop eta-touchdrv@touch2.service"
 
-# OTD devices (2621)
-ACTION=="remove", SUBSYSTEM=="usb", ATTR{idVendor}=="2621", RUN+="/usr/bin/systemctl stop eta-touchdrv@touch4.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2621", ATTR{idProduct}=="2201", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch4.service"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2621", ATTR{idProduct}=="4501", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch4.service"
+# OTD devices (2621) - 4-camera sensors
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2621", ATTR{idProduct}=="2201|4501", RUN{builtin}+="kmod load OpticalDrv", TAG+="systemd", ENV{SYSTEMD_WANTS}+="eta-touchdrv@touch4.service"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2621", RUN+="/bin/systemctl stop eta-touchdrv@touch4.service"

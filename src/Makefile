@@ -1,19 +1,22 @@
-MODULE = OpticalDrv
+MODULE := OpticalDrv
 
-ccflags-y += -I$(src)/include
+ccflags-y += -I$(src)/include -I$(src)
 
-
-C_FLAGS = -Wall
-
-ifneq ($(KERNELRELEASE),)
+ifneq ($(KBUILD_EXTMOD),)
 obj-m := $(MODULE).o
 else
 KVER ?= $(shell uname -r)
 KERNELDIR ?= /lib/modules/$(KVER)/build
-PWD := $(shell pwd)
+PWD := $(CURDIR)
 
-all:
+.PHONY: all clean modules install new rebuild
+
+all modules:
 	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+
+install: modules
+	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules_install
+	depmod -a $(KVER)
 
 new rebuild: clean all
 

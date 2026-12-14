@@ -1,5 +1,2 @@
-eta-touchdrv source: source-is-missing bin/touch4/OpticalTouchServer.*
-eta-touchdrv source: source-is-missing bin/touch4/OpticalCalibrationTool.*
-eta-touchdrv source: source-is-missing bin/touch2/OpticalTouchServer.*
-eta-touchdrv source: source-is-missing bin/touch2/OpticalCalibrationTool.*
- 
+eta-touchdrv source: source-is-missing [bin/touch2/*]
+eta-touchdrv source: source-is-missing [bin/touch4/*]

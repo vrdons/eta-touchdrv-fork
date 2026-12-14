@@ -1,0 +1,8 @@
+/dist/
+src/*.o
+src/*.ko
+src/*.mod*
+src/.*.cmd
+src/modules.order
+src/Module.symvers
+src/.tmp_versions/

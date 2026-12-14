@@ -2,6 +2,7 @@
 set -euo pipefail
 
 TYPE="${1:-}"
+MODULE="OpticalDrv"
 
 case "$TYPE" in
   touch2)
@@ -17,5 +18,15 @@ case "$TYPE" in
 esac
 
 [ -x "$BIN" ] || exit 0
-modprobe "OpticalDrv" || true
+
+if [ ! -d "/sys/module/${MODULE}" ]; then
+  if ! modprobe "$MODULE" 2>/dev/null; then
+    depmod -a "$(uname -r)" 2>/dev/null || true
+    modprobe "$MODULE" || {
+      echo "Failed to load kernel module ${MODULE} for kernel $(uname -r)" >&2
+      exit 1
+    }
+  fi
+fi
+
 exec "$BIN"

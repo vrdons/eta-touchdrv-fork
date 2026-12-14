@@ -2,16 +2,19 @@ Source: eta-touchdrv
 Section: kernel
 Priority: optional
 Maintainer: Fatih Altun <fatih.altun@pardus.org.tr>
-Build-Depends: debhelper (>=10), dkms, dh-dkms
-Standards-Version: 4.3.0
+Build-Depends: debhelper-compat (= 12), dh-dkms, dkms
+Standards-Version: 4.5.1
 Homepage: https://git.pardus.org.tr
-#Vcs-Git: git://anonscm.debian.org/collab-maint/eta-touchdrv.git
-#Vcs-Browser: http://anonscm.debian.org/?p=collab-maint/eta-touchdrv.git;a=summary
 
 Package: eta-touchdrv
-Architecture: amd64
-Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: Non-HID touchscreen drivers for Fatih IWBs
- These are drivers for non-hid 2-camera and 4-camera touchscreen sensors
- of Fatih Interactive White Boards. Kernel modules are open-source, but
- source code of server daemons are unavailable. They are provided by Vestel.
+Architecture: amd64 arm64
+Depends: dkms (>= 2.1.0.0), kmod, ${shlibs:Depends}, ${misc:Depends}
+Recommends: linux-headers-generic | linux-headers-amd64 | linux-headers-arm64 | linux-headers
+Description: Non-HID touchscreen DKMS driver and daemons for Fatih IWBs
+ Kernel-independent DKMS driver package and user-space server daemons for
+ non-HID 2-camera (IRTouch) and 4-camera (OTD) optical touchscreen sensors
+ found on Fatih Interactive White Boards.
+ .
+ The OpticalDrv kernel module source is distributed inside the package and
+ automatically rebuilt by DKMS across kernel upgrades on Debian, Ubuntu,
+ Pardus, and derivatives.

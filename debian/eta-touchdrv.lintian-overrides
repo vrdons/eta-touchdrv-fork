@@ -1,6 +1,6 @@
-eta-touchdrv: init.d-script-not-included-in-package etc/init.d/eta-touchdrv
-eta-touchdrv: binary-without-manpage usr/bin/touch2/OpticalTouchServer.*
-eta-touchdrv: binary-without-manpage usr/bin/touch2/OpticalCalibrationTool.*
-eta-touchdrv: binary-without-manpage usr/bin/touch4/OpticalTouchServer.*
-eta-touchdrv: binary-without-manpage usr/bin/touch4/OpticalCalibrationTool.*
-eta-touchdrv: binary-without-manpage usr/bin/touchdrv_install
+eta-touchdrv: no-manual-page [usr/bin/touch2/*]
+eta-touchdrv: no-manual-page [usr/bin/touch4/*]
+eta-touchdrv: no-manual-page [usr/bin/touchdrv_launcher]
+eta-touchdrv: subdir-in-usr-bin [usr/bin/touch2/]
+eta-touchdrv: subdir-in-usr-bin [usr/bin/touch4/]
+eta-touchdrv: statically-linked-binary [usr/bin/touch4/OpticalTouchServer.*]

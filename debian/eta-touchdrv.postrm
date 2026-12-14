@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+case "$1" in
+    remove|purge)
+        if command -v depmod >/dev/null 2>&1; then
+            depmod -a "$(uname -r)" 2>/dev/null || true
+        fi
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules 2>/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0
