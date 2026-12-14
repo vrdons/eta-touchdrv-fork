@@ -1,28 +1,29 @@
-#include <linux/init.h>
-#include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/errno.h>
-#include <linux/usb.h>
-#include <linux/input.h>
-#include <linux/usb/input.h>
-#include <linux/hid.h>
-#include <linux/delay.h>
-#include <linux/mutex.h>
 #include <linux/cdev.h>
-#include <linux/uaccess.h>
+#include <linux/delay.h>
+#include <linux/errno.h>
+#include <linux/hid.h>
+#include <linux/init.h>
+#include <linux/input.h>
 #include <linux/input/mt.h>
+#include <linux/kernel.h>
+#include <linux/kref.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/usb.h>
+#include <linux/usb/input.h>
 
 #include "OpticalDrv.h"
 
-#define DRIVER_NAME     "Optical touch device"
-
-#define err(format, arg...)                \
-    printk(KERN_ERR KBUILD_MODNAME ": " format "\n", ##arg)
-#define info(format, arg...)                \
-    printk(KERN_INFO KBUILD_MODNAME ": " format "\n", ##arg)
-
+#define DRIVER_NAME                     "Optical touch device"
 #define OPTICAL_MINOR_BASE              0
 #define OPTICAL_DEFAULT_MAX_PACKET_SIZE 64
+
+#define err(format, arg...) \
+    printk(KERN_ERR KBUILD_MODNAME ": " format "\n", ##arg)
+#define info(format, arg...) \
+    printk(KERN_INFO KBUILD_MODNAME ": " format "\n", ##arg)
 
 typedef struct _device_context_pool
 {
@@ -34,17 +35,15 @@ device_context_pool;
 
 typedef struct _device_context
 {
+    struct kref kref;
     struct usb_device *usb_device;
     struct input_dev *input_dev;
-    struct device* device;
-    dev_t dev;
-    void** file_private_data;
     int pipe_input;
     unsigned char pipe_interval;
     const struct optical_variant *variant;
     struct usb_class_driver class;
 
-    struct urb* interrupt_urb;
+    struct urb *interrupt_urb;
 
     spinlock_t lock;
 
@@ -57,6 +56,7 @@ typedef struct _device_context
     unsigned int buffer_length;
     unsigned long active_touch_slots;
 
+    bool char_dev_open;
     bool urb_submitted;
     bool input_device_open;
     bool disconnected;
@@ -64,7 +64,6 @@ typedef struct _device_context
     device_context_pool pool;
 }
 device_context;
-
 
 static const struct optical_variant variant_touch2 = {
     .device_node_format = "IRTouchOptical%03d",
@@ -76,7 +75,7 @@ static const struct optical_variant variant_touch4 = {
     .touch_point_count = 10,
 };
 
-static struct usb_device_id const dev_table[] =
+static const struct usb_device_id dev_table[] =
 {
     { USB_DEVICE(0x6615, 0x0084), .driver_info = (kernel_ulong_t)&variant_touch2 },
     { USB_DEVICE(0x6615, 0x0085), .driver_info = (kernel_ulong_t)&variant_touch2 },
@@ -90,10 +89,30 @@ static struct usb_device_id const dev_table[] =
 };
 
 static struct usb_driver optical_driver;
-static struct file_operations optical_fops;
 static DEFINE_MUTEX(optical_file_lock);
 
-static int submit_urb(device_context* optical, gfp_t gfp_mask)
+static void optical_delete(struct kref *kref)
+{
+    device_context *optical = container_of(kref, device_context, kref);
+
+    if (optical->interrupt_urb != NULL)
+    {
+        usb_free_urb(optical->interrupt_urb);
+    }
+    if (optical->ongoing_buffer != NULL && optical->usb_device != NULL)
+    {
+        usb_free_coherent(optical->usb_device, optical->buffer_capacity,
+                          optical->ongoing_buffer, optical->ongoing_buffer_dma);
+    }
+    if (optical->usb_device != NULL)
+    {
+        usb_put_dev(optical->usb_device);
+    }
+    kfree(optical->buffer);
+    kfree(optical);
+}
+
+static int submit_urb(device_context *optical, gfp_t gfp_mask)
 {
     int retval;
 
@@ -104,17 +123,19 @@ static int submit_urb(device_context* optical, gfp_t gfp_mask)
     }
     return retval;
 }
-static void cancel_urb(device_context* device)
+
+static void cancel_urb(device_context *optical)
 {
-    usb_kill_urb(device->interrupt_urb);
+    usb_kill_urb(optical->interrupt_urb);
 }
 
-static bool optical_has_active_consumer(device_context* optical)
+static bool optical_has_active_consumer(const device_context *optical)
 {
-    return optical->file_private_data != NULL || optical->input_device_open;
+    return READ_ONCE(optical->char_dev_open) ||
+           READ_ONCE(optical->input_device_open);
 }
 
-static int optical_ensure_urb_started(device_context* optical, gfp_t gfp_mask)
+static int optical_ensure_urb_started(device_context *optical, gfp_t gfp_mask)
 {
     int retval;
 
@@ -129,29 +150,30 @@ static int optical_ensure_urb_started(device_context* optical, gfp_t gfp_mask)
         mutex_unlock(&optical_file_lock);
         return 0;
     }
-    optical->urb_submitted = true;
+    WRITE_ONCE(optical->urb_submitted, true);
     retval = submit_urb(optical, gfp_mask);
     if (retval != 0)
     {
-        optical->urb_submitted = false;
+        WRITE_ONCE(optical->urb_submitted, false);
     }
     mutex_unlock(&optical_file_lock);
     return retval;
 }
 
-static void optical_maybe_stop_urb(device_context* optical)
+static void optical_maybe_stop_urb(device_context *optical)
 {
     mutex_lock(&optical_file_lock);
     if (!optical->disconnected && optical->urb_submitted &&
         !optical_has_active_consumer(optical))
     {
-        optical->urb_submitted = false;
+        WRITE_ONCE(optical->urb_submitted, false);
         cancel_urb(optical);
     }
     mutex_unlock(&optical_file_lock);
 }
 
-static ssize_t optical_read(struct file * filp, char * buffer, size_t count, loff_t * ppos)
+static ssize_t optical_read(struct file *filp, char __user *buffer,
+                            size_t count, loff_t *ppos)
 {
     device_context *optical;
     unsigned char stack_buffer[OPTICAL_DEFAULT_MAX_PACKET_SIZE];
@@ -204,22 +226,22 @@ out:
     return ret;
 }
 
-static ssize_t optical_write(struct file * filp, const char * user_buffer, size_t count, loff_t * ppos)
+static ssize_t optical_write(struct file *filp, const char __user *user_buffer,
+                             size_t count, loff_t *ppos)
 {
-    device_context *optical;
+    device_context *optical = filp->private_data;
 
-    optical = filp->private_data;
     if (optical == NULL)
     {
         return -EFAULT;
     }
-
     return -EFAULT;
 }
 
-static long set_report(device_context *optical, unsigned short length, void const* data)
+static long set_report(device_context *optical, unsigned short length,
+                       void const __user *data)
 {
-    void* kernel_data;
+    void *kernel_data;
     int r;
 
     kernel_data = kmalloc(length, GFP_KERNEL);
@@ -238,16 +260,20 @@ static long set_report(device_context *optical, unsigned short length, void cons
         {
             break;
         }
-        r = usb_control_msg(optical->usb_device, usb_sndctrlpipe(optical->usb_device, 0), 0, 0x40, 0, 0, kernel_data, length, 1000);
+        r = usb_control_msg(optical->usb_device,
+                            usb_sndctrlpipe(optical->usb_device, 0),
+                            0, 0x40, 0, 0, kernel_data, length, 1000);
         kfree(kernel_data);
         return r;
     } while (false);
     kfree(kernel_data);
     return -EFAULT;
 }
-static long get_report(device_context *optical, unsigned short length, void* data)
+
+static long get_report(device_context *optical, unsigned short length,
+                       void __user *data)
 {
-    void* kernel_data;
+    void *kernel_data;
     int r;
 
     kernel_data = kmalloc(length, GFP_KERNEL);
@@ -261,7 +287,9 @@ static long get_report(device_context *optical, unsigned short length, void* dat
         {
             break;
         }
-        r = usb_control_msg(optical->usb_device, usb_rcvctrlpipe(optical->usb_device, 0), 0, 0xc0, 0, 0, kernel_data, length, 1000);
+        r = usb_control_msg(optical->usb_device,
+                            usb_rcvctrlpipe(optical->usb_device, 0),
+                            0, 0xc0, 0, 0, kernel_data, length, 1000);
         if (r >= 0)
         {
             if (copy_to_user(data, kernel_data, r) != 0)
@@ -275,11 +303,13 @@ static long get_report(device_context *optical, unsigned short length, void* dat
     kfree(kernel_data);
     return -EFAULT;
 }
-static long sync_absolute_mouse(device_context *optical, unsigned short length, void const* data)
+
+static long sync_absolute_mouse(device_context *optical, unsigned short length,
+                                void const __user *data)
 {
-    // TODO
     return 0;
 }
+
 static long sync_touch_points(device_context *optical,
                               const OpticalReportTouchPoint *touch_points,
                               size_t touch_point_count)
@@ -346,7 +376,7 @@ static void release_touch_points(device_context *optical)
 }
 
 static long sync_touch_report(device_context *optical, unsigned short length,
-                              void const *data, size_t touch_point_count)
+                              void const __user *data, size_t touch_point_count)
 {
     OpticalReportTouchPoint points[OPTICAL_MAX_TOUCH_POINTS];
     size_t packet_size;
@@ -377,36 +407,44 @@ static long sync_touch_report(device_context *optical, unsigned short length,
     }
     return (long)packet_size;
 }
-static long sync_keyboard(device_context *optical, unsigned short length, void const* data)
-{
-    // TODO
-    return 0;
-}
-static long sync_diagnosis(device_context *optical, unsigned short length, void const* data)
-{
-    // TODO
-    return 0;
-}
-static long sync_rawtouch(device_context *optical, unsigned short length, void const* data)
-{
-    // TODO
-    return 0;
-}
-static long sync_touch(device_context *optical, unsigned short length, void const* data)
-{
-    // TODO
-    return 0;
-}
-static long sync_virtualkey(device_context *optical, unsigned short length, void const* data)
-{
-    // TODO
-    return 0;
-}
-static long optical_unlocked_ioctl(struct file * filp, unsigned int ctl_code, unsigned long ctl_param)
-{
-    device_context *optical;
 
-    optical = filp->private_data;
+static long sync_keyboard(device_context *optical, unsigned short length,
+                          void const __user *data)
+{
+    return 0;
+}
+
+static long sync_diagnosis(device_context *optical, unsigned short length,
+                           void const __user *data)
+{
+    return 0;
+}
+
+static long sync_rawtouch(device_context *optical, unsigned short length,
+                          void const __user *data)
+{
+    return 0;
+}
+
+static long sync_touch(device_context *optical, unsigned short length,
+                       void const __user *data)
+{
+    return 0;
+}
+
+static long sync_virtualkey(device_context *optical, unsigned short length,
+                            void const __user *data)
+{
+    return 0;
+}
+
+static long optical_unlocked_ioctl(struct file *filp, unsigned int ctl_code,
+                                   unsigned long ctl_param)
+{
+    device_context *optical = filp->private_data;
+    unsigned short length = ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK;
+    void __user *argp = (void __user *)ctl_param;
+
     if (optical == NULL)
     {
         return -EFAULT;
@@ -415,48 +453,45 @@ static long optical_unlocked_ioctl(struct file * filp, unsigned int ctl_code, un
     switch (ctl_code & OPTICAL_IOCTL_CODE_TYPE_MASK)
     {
     case OPTICAL_IOCTL_CODE_TYPE_SET_REPORT:
-        return set_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return set_report(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_GET_REPORT:
-        return get_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void*)ctl_param);
+        return get_report(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_ABSOLUTEMOUSE:
-        return sync_absolute_mouse(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_absolute_mouse(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_SINGLETOUCH:
-        return sync_touch_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK,
-                                 (void const *)ctl_param, 1);
+        return sync_touch_report(optical, length, argp, 1);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_MULTITOUCH:
-        return sync_touch_report(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK,
-                                 (void const *)ctl_param, optical->variant->touch_point_count);
+        return sync_touch_report(optical, length, argp,
+                                 optical->variant->touch_point_count);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_KEYBOARD:
-        return sync_keyboard(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_keyboard(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_DIAGNOSIS:
-        return sync_diagnosis(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_diagnosis(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_RAWTOUCH:
-        return sync_rawtouch(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_rawtouch(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_TOUCH:
-        return sync_touch(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
+        return sync_touch(optical, length, argp);
     case OPTICAL_IOCTL_CODE_TYPE_SYNC_VIRTUALKEY:
-        return sync_virtualkey(optical, ctl_code & OPTICAL_IOCTL_CODE_LENGTH_MASK, (void const*)ctl_param);
-
+        return sync_virtualkey(optical, length, argp);
     }
     return 0;
 }
 
-static int optical_open(struct inode * inode, struct file * filp)
+static int optical_open(struct inode *inode, struct file *filp)
 {
-    device_context* optical;
-    struct usb_interface* interface;
+    device_context *optical;
+    struct usb_interface *interface;
     int retval;
     int subminor;
 
     subminor = iminor(inode);
-
     interface = usb_find_interface(&optical_driver, subminor);
-
     if (interface == NULL)
     {
         err("%s: interface ptr is NULL.", __func__);
         return -1;
     }
+
     optical = usb_get_intfdata(interface);
     if (optical == NULL)
     {
@@ -464,14 +499,21 @@ static int optical_open(struct inode * inode, struct file * filp)
     }
 
     mutex_lock(&optical_file_lock);
-    if (optical->file_private_data != NULL)
+    if (optical->disconnected)
+    {
+        mutex_unlock(&optical_file_lock);
+        return -ENODEV;
+    }
+    if (optical->char_dev_open)
     {
         mutex_unlock(&optical_file_lock);
         return -EFAULT;
     }
-    optical->file_private_data = &filp->private_data;
-    filp->private_data = optical;
+    WRITE_ONCE(optical->char_dev_open, true);
+    kref_get(&optical->kref);
     mutex_unlock(&optical_file_lock);
+
+    filp->private_data = optical;
 
     retval = optical_ensure_urb_started(optical, GFP_KERNEL);
     if (retval == 0)
@@ -479,39 +521,39 @@ static int optical_open(struct inode * inode, struct file * filp)
         return 0;
     }
 
-    mutex_lock(&optical_file_lock);
-    if (optical->file_private_data == &filp->private_data)
-    {
-        optical->file_private_data = NULL;
-    }
     filp->private_data = NULL;
+    mutex_lock(&optical_file_lock);
+    WRITE_ONCE(optical->char_dev_open, false);
     mutex_unlock(&optical_file_lock);
+    kref_put(&optical->kref, optical_delete);
     return retval;
 }
 
-static int optical_release(struct inode * inode, struct file * filp)
+static int optical_release(struct inode *inode, struct file *filp)
 {
-    device_context* device;
+    device_context *optical = filp->private_data;
+
+    if (optical == NULL)
+    {
+        return 0;
+    }
+
+    filp->private_data = NULL;
 
     mutex_lock(&optical_file_lock);
-    device = filp->private_data;
-    if (device != NULL)
+    WRITE_ONCE(optical->char_dev_open, false);
+    if (!optical->disconnected)
     {
-        device->file_private_data = NULL;
+        release_touch_points(optical);
     }
-    filp->private_data = NULL;
     mutex_unlock(&optical_file_lock);
 
-    if (device != NULL)
-    {
-        release_touch_points(device);
-        optical_maybe_stop_urb(device);
-    }
-
+    optical_maybe_stop_urb(optical);
+    kref_put(&optical->kref, optical_delete);
     return 0;
 }
 
-static struct file_operations optical_fops =
+static const struct file_operations optical_fops =
 {
     .owner = THIS_MODULE,
     .read = optical_read,
@@ -521,11 +563,10 @@ static struct file_operations optical_fops =
     .release = optical_release,
 };
 
-static void on_interrupt(struct urb* interrupt_urb)
+static void on_interrupt(struct urb *interrupt_urb)
 {
-    device_context* optical;
-
-    optical = interrupt_urb->context;
+    device_context *optical = interrupt_urb->context;
+    unsigned long flags;
 
     switch (interrupt_urb->status)
     {
@@ -533,27 +574,22 @@ static void on_interrupt(struct urb* interrupt_urb)
     case -ENOENT:
     case -ESHUTDOWN:
         return;
+    default:
+        break;
     }
 
-    spin_lock(&optical->lock);
-    if (interrupt_urb->status == 0)
+    spin_lock_irqsave(&optical->lock, flags);
+    if (interrupt_urb->status == 0 && interrupt_urb->actual_length > 0)
     {
-        if (interrupt_urb->actual_length > 0)
-        {
-            unsigned int length;
+        unsigned int length = min_t(unsigned int, interrupt_urb->actual_length,
+                                    optical->buffer_capacity);
 
-            length = min_t(unsigned int, interrupt_urb->actual_length,
-                           optical->buffer_capacity);
-            memcpy(optical->buffer, optical->ongoing_buffer, length);
-            optical->buffer_length = length;
-        }
+        memcpy(optical->buffer, optical->ongoing_buffer, length);
+        optical->buffer_length = length;
     }
-    spin_unlock(&optical->lock);
+    spin_unlock_irqrestore(&optical->lock, flags);
 
-    /* Flag reads are lockless: worst case is one extra URB cycle before a
-     * stop takes effect, which is harmless. A mutex cannot be used here
-     * because this is interrupt context. */
-    if (optical->disconnected || !optical->urb_submitted ||
+    if (READ_ONCE(optical->disconnected) || !READ_ONCE(optical->urb_submitted) ||
         !optical_has_active_consumer(optical))
     {
         return;
@@ -561,79 +597,107 @@ static void on_interrupt(struct urb* interrupt_urb)
 
     if (submit_urb(optical, GFP_ATOMIC) != 0)
     {
-        optical->urb_submitted = false;
+        WRITE_ONCE(optical->urb_submitted, false);
     }
 }
 
-static int optical_open_device(struct input_dev * input_dev)
+static int optical_open_device(struct input_dev *input_dev)
 {
-    device_context* optical;
+    device_context *optical = input_get_drvdata(input_dev);
 
-    optical = input_get_drvdata(input_dev);
     info("%s", __func__);
 
     mutex_lock(&optical_file_lock);
-    optical->input_device_open = true;
+    WRITE_ONCE(optical->input_device_open, true);
     mutex_unlock(&optical_file_lock);
 
     return optical_ensure_urb_started(optical, GFP_KERNEL);
 }
 
-static void optical_close_device(struct input_dev * input_dev)
+static void optical_close_device(struct input_dev *input_dev)
 {
-    device_context* device;
+    device_context *optical = input_get_drvdata(input_dev);
 
-    device = input_get_drvdata(input_dev);
     info("%s", __func__);
 
     mutex_lock(&optical_file_lock);
-    device->input_device_open = false;
+    WRITE_ONCE(optical->input_device_open, false);
+    if (!optical->disconnected)
+    {
+        release_touch_points(optical);
+    }
     mutex_unlock(&optical_file_lock);
 
-    release_touch_points(device);
-    optical_maybe_stop_urb(device);
+    optical_maybe_stop_urb(optical);
 }
 
-static void device_context_init(device_context* obj, struct usb_interface* intf)
+static int device_context_init(device_context *obj, struct usb_interface *intf)
 {
+    const struct usb_host_interface *alt = intf->cur_altsetting;
+    const struct usb_endpoint_descriptor *ep_found = NULL;
     int i;
 
-    obj->usb_device = interface_to_usbdev(intf);
+    obj->usb_device = usb_get_dev(interface_to_usbdev(intf));
 
-    for (i = 0; i < intf->cur_altsetting->desc.bNumEndpoints; i++)
+    for (i = 0; i < alt->desc.bNumEndpoints; i++)
     {
-        if (intf->cur_altsetting->endpoint[i].desc.bEndpointAddress & USB_DIR_IN)
+        const struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
+
+        if (usb_endpoint_is_int_in(ep))
         {
-            obj->pipe_input = usb_rcvintpipe(obj->usb_device, intf->cur_altsetting->endpoint[i].desc.bEndpointAddress);
-            obj->max_packet_size = usb_endpoint_maxp(&intf->cur_altsetting->endpoint[i].desc);
-            obj->pipe_interval = intf->cur_altsetting->endpoint[i].desc.bInterval;
-            return;
+            ep_found = ep;
+            break;
+        }
+        if (ep_found == NULL && usb_endpoint_dir_in(ep))
+        {
+            ep_found = ep;
         }
     }
+
+    if (ep_found == NULL)
+    {
+        return -ENODEV;
+    }
+
+    obj->pipe_input = usb_rcvintpipe(obj->usb_device, ep_found->bEndpointAddress);
+    obj->max_packet_size = usb_endpoint_maxp(ep_found);
+    if (obj->max_packet_size == 0)
+    {
+        obj->max_packet_size = OPTICAL_DEFAULT_MAX_PACKET_SIZE;
+    }
+    obj->pipe_interval = ep_found->bInterval ? ep_found->bInterval : 1;
+    return 0;
 }
 
-static void input_dev_init(struct input_dev* obj, device_context* optical,
-                           struct usb_device* usb_device, struct device* parent)
+static int input_dev_init(struct input_dev *obj, device_context *optical,
+                          struct usb_device *usb_device, struct device *parent)
 {
-    device_context_pool* pool = &optical->pool;
+    device_context_pool *pool = &optical->pool;
+
     if (usb_device->manufacturer != NULL)
     {
         strscpy(pool->name, usb_device->manufacturer, sizeof(pool->name));
     }
     else
     {
-        pool->name[0] = 0;
+        pool->name[0] = '\0';
     }
 
     if (usb_device->product != NULL)
     {
-        strlcat(pool->name, " ", sizeof(pool->name));
+        if (pool->name[0] != '\0')
+        {
+            strlcat(pool->name, " ", sizeof(pool->name));
+        }
         strlcat(pool->name, usb_device->product, sizeof(pool->name));
     }
 
-    if (strlen(pool->name) == 0)
+    if (pool->name[0] == '\0')
     {
-        snprintf(pool->name, sizeof(pool->name), "Optical touch device %04x:%04x", le16_to_cpu(usb_device->descriptor.idVendor), le16_to_cpu(usb_device->descriptor.idProduct));
+        snprintf(pool->name, sizeof(pool->name),
+                 "Optical touch device %04x:%04x",
+                 le16_to_cpu(usb_device->descriptor.idVendor),
+                 le16_to_cpu(usb_device->descriptor.idProduct));
     }
 
     usb_make_path(usb_device, pool->phys, sizeof(pool->phys));
@@ -644,160 +708,165 @@ static void input_dev_init(struct input_dev* obj, device_context* optical,
 
     usb_to_input_id(usb_device, &obj->id);
     obj->dev.parent = parent;
-
-    //û����ʵ����;
-    //input_set_drvdata(obj, optical);
-
     obj->open = optical_open_device;
     obj->close = optical_close_device;
 
-    obj->evbit[0] = BIT(EV_KEY) | BIT(EV_ABS);
-    set_bit(BTN_TOUCH, obj->keybit);
-    set_bit(EV_SYN, obj->evbit);
-    set_bit(EV_KEY, obj->evbit);
-    set_bit(EV_ABS, obj->evbit);
-    obj->absbit[0] = BIT(ABS_MT_PRESSURE) | BIT(ABS_MT_POSITION_X) | BIT(ABS_MT_POSITION_Y) | BIT(ABS_MT_TOUCH_MAJOR) | BIT(ABS_MT_TOUCH_MINOR);
+    __set_bit(EV_SYN, obj->evbit);
+    __set_bit(EV_KEY, obj->evbit);
+    __set_bit(EV_ABS, obj->evbit);
+    __set_bit(BTN_TOUCH, obj->keybit);
 
     input_set_abs_params(obj, ABS_MT_PRESSURE, 0, 1, 0, 0);
     input_set_abs_params(obj, ABS_MT_POSITION_X, 0, 32767, 0, 0);
     input_set_abs_params(obj, ABS_MT_POSITION_Y, 0, 32767, 0, 0);
     input_set_abs_params(obj, ABS_MT_TOUCH_MAJOR, 0, 32767, 0, 0);
     input_set_abs_params(obj, ABS_MT_TOUCH_MINOR, 0, 32767, 0, 0);
-    input_mt_init_slots(obj, optical->variant->touch_point_count, INPUT_MT_DIRECT);
+
+    return input_mt_init_slots(obj, optical->variant->touch_point_count,
+                               INPUT_MT_DIRECT);
 }
 
-static int optical_probe(struct usb_interface * intf, const struct usb_device_id *id)
+static int optical_probe(struct usb_interface *intf,
+                         const struct usb_device_id *id)
 {
+    device_context *optical;
     int retval;
-    device_context * optical;
 
-    do
+    if (id == NULL || id->driver_info == 0)
     {
-        optical = kzalloc(sizeof(device_context), GFP_KERNEL);
-        if (optical == NULL)
-        {
-            err("%s: Out of memory.", __func__);
-            break;
-        }
-        do
-        {
-            optical->variant = (const struct optical_variant *)id->driver_info;
-            snprintf(optical->pool.class_name, sizeof(optical->pool.class_name),
-                     "%s", optical->variant->device_node_format);
-            optical->class.name = optical->pool.class_name;
-            optical->class.fops = &optical_fops;
-            optical->class.minor_base = OPTICAL_MINOR_BASE;
-            optical->file_private_data = NULL;
-            device_context_init(optical, intf);
-            if (optical->max_packet_size == 0)
-            {
-                optical->max_packet_size = OPTICAL_DEFAULT_MAX_PACKET_SIZE;
-            }
-            optical->buffer_capacity = optical->max_packet_size;
-            optical->input_dev = input_allocate_device();
-            if (optical->input_dev == NULL)
-            {
-                break;
-            }
-            optical->buffer = kzalloc(optical->buffer_capacity, GFP_KERNEL);
-            if (optical->buffer == NULL)
-            {
-                break;
-            }
-            do
-            {
-                spin_lock_init(&optical->lock);
-                optical->ongoing_buffer = usb_alloc_coherent(optical->usb_device, optical->buffer_capacity, GFP_ATOMIC, &optical->ongoing_buffer_dma);
-                if (optical->ongoing_buffer == NULL)
-                {
-                    break;
-                }
-                do
-                {
-                    optical->interrupt_urb = usb_alloc_urb(0, GFP_KERNEL);
-                    if (optical->interrupt_urb == NULL)
-                    {
-                        break;
-                    }
-                    do
-                    {
-                        usb_fill_int_urb(optical->interrupt_urb, optical->usb_device, optical->pipe_input, optical->ongoing_buffer, optical->buffer_capacity, on_interrupt, optical, optical->pipe_interval);
-                        optical->interrupt_urb->transfer_dma = optical->ongoing_buffer_dma;
-                        optical->interrupt_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
-                        optical->buffer_length = 0;
-                        optical->interrupt_urb->dev = optical->usb_device;
-                        input_dev_init(optical->input_dev, optical, optical->usb_device, &intf->dev);
-                        input_set_drvdata(optical->input_dev, optical);
-                        retval = input_register_device(optical->input_dev);
-                        if (retval != 0)
-                        {
-                            break;
-                        }
-                        do
-                        {
-                            usb_set_intfdata(intf, optical);
-                            do
-                            {
-                                msleep(500);
-                                if (usb_register_dev(intf, &optical->class) != 0)
-                                {
-                                    break;
-                                }
-                                return 0;
+        return -ENODEV;
+    }
 
+    optical = kzalloc(sizeof(*optical), GFP_KERNEL);
+    if (optical == NULL)
+    {
+        err("%s: Out of memory.", __func__);
+        return -ENOMEM;
+    }
 
-                            } while (false);
-                            usb_set_intfdata(intf, NULL);
-                        } while (false);
-                        //ԭ��û�е���input_unregister_device
-                        input_unregister_device(optical->input_dev);
-                        optical->input_dev = NULL;
-                    } while (false);
-                    usb_free_urb(optical->interrupt_urb);
-                } while (false);
-                usb_free_coherent(optical->usb_device, optical->buffer_capacity, optical->ongoing_buffer, optical->ongoing_buffer_dma);
-            } while (false);
-            kfree(optical->buffer);
-            if (optical->input_dev != NULL)
-            {
-                input_free_device(optical->input_dev);
-            }
-        } while (false);
-        if (optical->file_private_data != NULL)
-        {
-            *(optical->file_private_data) = NULL;
-        }
-        optical->file_private_data = NULL;
-        kfree(optical);
-    } while (false);
-    return -ENOMEM;
+    kref_init(&optical->kref);
+    spin_lock_init(&optical->lock);
+
+    optical->variant = (const struct optical_variant *)id->driver_info;
+    snprintf(optical->pool.class_name, sizeof(optical->pool.class_name),
+             "%s", optical->variant->device_node_format);
+    optical->class.name = optical->pool.class_name;
+    optical->class.fops = &optical_fops;
+    optical->class.minor_base = OPTICAL_MINOR_BASE;
+
+    retval = device_context_init(optical, intf);
+    if (retval != 0)
+    {
+        err("%s: No interrupt IN endpoint found.", __func__);
+        goto err_put_kref;
+    }
+
+    optical->buffer_capacity = optical->max_packet_size;
+    optical->buffer = kzalloc(optical->buffer_capacity, GFP_KERNEL);
+    if (optical->buffer == NULL)
+    {
+        retval = -ENOMEM;
+        goto err_put_kref;
+    }
+
+    optical->ongoing_buffer = usb_alloc_coherent(optical->usb_device,
+                                                 optical->buffer_capacity,
+                                                 GFP_KERNEL,
+                                                 &optical->ongoing_buffer_dma);
+    if (optical->ongoing_buffer == NULL)
+    {
+        retval = -ENOMEM;
+        goto err_put_kref;
+    }
+
+    optical->interrupt_urb = usb_alloc_urb(0, GFP_KERNEL);
+    if (optical->interrupt_urb == NULL)
+    {
+        retval = -ENOMEM;
+        goto err_put_kref;
+    }
+
+    usb_fill_int_urb(optical->interrupt_urb, optical->usb_device,
+                     optical->pipe_input, optical->ongoing_buffer,
+                     optical->buffer_capacity, on_interrupt, optical,
+                     optical->pipe_interval);
+    optical->interrupt_urb->transfer_dma = optical->ongoing_buffer_dma;
+    optical->interrupt_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+
+    optical->input_dev = input_allocate_device();
+    if (optical->input_dev == NULL)
+    {
+        retval = -ENOMEM;
+        goto err_put_kref;
+    }
+
+    retval = input_dev_init(optical->input_dev, optical,
+                            optical->usb_device, &intf->dev);
+    if (retval != 0)
+    {
+        input_free_device(optical->input_dev);
+        optical->input_dev = NULL;
+        goto err_put_kref;
+    }
+
+    input_set_drvdata(optical->input_dev, optical);
+    retval = input_register_device(optical->input_dev);
+    if (retval != 0)
+    {
+        optical->input_dev = NULL;
+        goto err_put_kref;
+    }
+
+    usb_set_intfdata(intf, optical);
+    msleep(500);
+
+    retval = usb_register_dev(intf, &optical->class);
+    if (retval != 0)
+    {
+        usb_set_intfdata(intf, NULL);
+        cancel_urb(optical);
+        input_unregister_device(optical->input_dev);
+        optical->input_dev = NULL;
+        goto err_put_kref;
+    }
+
+    return 0;
+
+err_put_kref:
+    kref_put(&optical->kref, optical_delete);
+    return retval;
 }
 
-static void optical_disconnect(struct usb_interface * intf)
+static void optical_disconnect(struct usb_interface *intf)
 {
-    device_context* optical = usb_get_intfdata(intf);
+    device_context *optical = usb_get_intfdata(intf);
+    struct input_dev *input_dev;
+
+    if (optical == NULL)
+    {
+        return;
+    }
 
     usb_deregister_dev(intf, &optical->class);
     usb_set_intfdata(intf, NULL);
 
     mutex_lock(&optical_file_lock);
-    optical->disconnected = true;
-    optical->urb_submitted = false;
-    optical->input_device_open = false;
-    if (optical->file_private_data != NULL)
-    {
-        (*optical->file_private_data) = NULL;
-    }
-    optical->file_private_data = NULL;
+    WRITE_ONCE(optical->disconnected, true);
+    WRITE_ONCE(optical->urb_submitted, false);
+    WRITE_ONCE(optical->input_device_open, false);
+    release_touch_points(optical);
+    input_dev = optical->input_dev;
+    optical->input_dev = NULL;
     mutex_unlock(&optical_file_lock);
 
     cancel_urb(optical);
-    release_touch_points(optical);
-    input_unregister_device(optical->input_dev);
-    usb_free_urb(optical->interrupt_urb);
-    usb_free_coherent(optical->usb_device, optical->buffer_capacity, optical->ongoing_buffer, optical->ongoing_buffer_dma);
-    kfree(optical->buffer);
-    kfree(optical);
+
+    if (input_dev != NULL)
+    {
+        input_unregister_device(input_dev);
+    }
+
+    kref_put(&optical->kref, optical_delete);
 }
 
 static struct usb_driver optical_driver =
@@ -808,12 +877,9 @@ static struct usb_driver optical_driver =
     .id_table = dev_table,
 };
 
-
 module_usb_driver(optical_driver);
 
 MODULE_DESCRIPTION("USB driver for Optical touch screen");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Optical touch screen");
-
-// necessary ?
 MODULE_DEVICE_TABLE(usb, dev_table);
